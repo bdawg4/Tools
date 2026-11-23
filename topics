@@ -1,0 +1,37 @@
+i can see a lot of the shake ups as we are trying to change things too quickly.. at the same time , i see Sal took some of the feedback i provided in terms of how we did things at my previous role..
+
+understanding what we can automate and what makes sense
+
+
+"One thing I wanted to mention is that I appreciate how receptive the team has been to feedback. When we initially spoke, I brought up a few ideas around improving how we manage operational work, particularly introducing an on-call rotation and dedicating time specifically to ticket handling. pI noticed that our team lead took some of those suggestions and started implementing them almost immediately, which was great to see."
+
+"I think we're moving in the right direction, although we're still finding the right balance. Even during the dedicated ticket rotation, we tend to get pulled back into project work. I think there's an opportunity to refine that model so we can get the intended benefits."
+
+
+"Something I've been thinking about is taking a more data-driven approach to understanding where our team spends the most time.
+
+Rather than immediately identifying things to automate, I think it would be valuable to look at historical ticket data over the last six to twelve months and identify patterns.
+
+For example, what are the most frequent requests? Which categories require the most manual intervention? Which ones keep coming back?
+
+That would give us a better understanding of our operational pain points and help us prioritize automation based on actual demand rather than assumptions."
+
+
+Automation should be driven by value, not simply by technology
+You can connect this to your background in infrastructure automation, CI/CD, and operational engineering.
+
+What to say:
+"I'm definitely interested in helping the team move toward more automation, but I also think we need to be selective about where it makes sense.
+
+Not every manual task necessarily needs automation. I'd rather focus on repetitive, high-volume, low-risk processes where we can demonstrate measurable time savings.
+
+We can start with a small proof of concept, measure the results, and then determine whether it's worth scaling."
+
+For example:
+Opportunity	Potential benefit
+Recurring AD permission requests	Standardized approval and fulfillment
+Domain controller health checks	Reduced manual validation
+DC upgrade prerequisites	Faster and more consistent upgrades
+Service restart workflows	Faster incident response with guardrails
+Ticket classification and routing	Reduced manual triage
+Configuration drift detection	Improved consistency and compliance
