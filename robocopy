@@ -1,0 +1,1 @@
+robocopy "\\OLDDFS01\E$\DFS\AdminTools" "E:\DFS\AdminTools" /E /B /COPYALL /R:6 /W:5 /MT:64 /XD DfsrPrivate /TEE /LOG:C:\Temp\AdminTools-Preseed.log /V
