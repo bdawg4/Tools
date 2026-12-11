@@ -14,6 +14,8 @@ Get-ADObject (Get-ADRootDSE).schemaNamingContext -Property objectVersion | Selec
 2019	88
 2022	88
 
+D:\setup.exe /auto upgrade /compat scanonly /dynamicupdate disable # checks requirements
+
 D:\support\adprep\adprep.exe /forestprep
 
 D:\support\adprep\adprep.exe /domainprep
