@@ -1,0 +1,22 @@
+1. any monitoring check? crowdstrike, trellix
+2. announce in chat of event..
+3. powerdown to backup ovf
+4. take snapshot
+
+
+then:
+
+1. check schema version 
+
+Get-ADObject (Get-ADRootDSE).schemaNamingContext -Property objectVersion | Select-Object objectVersion
+
+2016	87
+2019	88
+2022	88
+
+D:\support\adprep\adprep.exe /forestprep
+
+D:\support\adprep\adprep.exe /domainprep
+
+repadmin /syncall /AdeP
+repadmin /replsummary
