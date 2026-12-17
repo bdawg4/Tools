@@ -1,0 +1,258 @@
+param(
+[string]$Server,
+
+[string[]]$GenericAccountTypes = @("g"),
+
+[string[]]$ServiceAccountTypes = @("s")
+)
+
+Import-Module ActiveDirectory -ErrorAction Stop
+
+$Generated = Get-Date -Format "MM/dd/yyyy HH:mm:ss zzz"
+$RequiredMaxPasswordAge = 180
+
+# Identify domain controller
+if (-not $Server) {
+$Server = (Get-ADDomainController -Discover `
+-ErrorAction Stop).HostName
+}
+
+# Identify domain
+$Domain = (Get-ADDomain `
+-Server $Server `
+-ErrorAction Stop).DNSRoot
+
+# Validate account type classifications
+$Overlap = @(
+$GenericAccountTypes | Where-Object {
+$_ -in $ServiceAccountTypes
+}
+)
+
+if ($Overlap.Count -gt 0) {
+throw "Generic and service account types must not overlap."
+}
+
+# Retrieve Default Domain Password Policy
+$DomainPolicy = Get-ADDefaultDomainPasswordPolicy `
+-Server $Server `
+-ErrorAction Stop
+
+# Retrieve Fine-Grained Password Policies
+$PSOs = @{}
+
+Get-ADFineGrainedPasswordPolicy `
+-Filter * `
+-Server $Server `
+-ErrorAction Stop |
+ForEach-Object {
+$PSOs[$_.DistinguishedName] = $_
+}
+
+# Retrieve generic and service accounts
+$Users = @(
+Get-ADUser -Filter * `
+-Server $Server `
+-Properties employeeType,
+PasswordNeverExpires,
+userAccountControl,
+msDS-ResultantPSO `
+-ErrorAction Stop |
+Where-Object {
+$_.employeeType -in $GenericAccountTypes -or
+$_.employeeType -in $ServiceAccountTypes
+}
+)
+
+# Account population
+$GenericAccounts = @(
+$Users | Where-Object {
+$_.employeeType -in $GenericAccountTypes
+}
+).Count
+
+$ServiceAccounts = @(
+$Users | Where-Object {
+$_.employeeType -in $ServiceAccountTypes
+}
+).Count
+
+$TotalAccounts = $Users.Count
+
+# Initialize enforcement counters
+$Enforced = 0
+$ExpirationDisabled = 0
+$PolicyExceeds180 = 0
+$PolicyNoExpiration = 0
+$UnableToDetermine = 0
+$Failed = @()
+
+# Evaluate effective password expiration
+foreach ($User in $Users) {
+
+# Account-level password expiration overrides
+# 0x10000 - DONT_EXPIRE_PASSWORD
+# 0x40000 - SMARTCARD_REQUIRED
+# 0x00800 - INTERDOMAIN_TRUST_ACCOUNT
+# 0x01000 - WORKSTATION_TRUST_ACCOUNT
+# 0x02000 - SERVER_TRUST_ACCOUNT
+
+if ($User.PasswordNeverExpires -or
+($User.userAccountControl -band 0x53800)) {
+
+$ExpirationDisabled++
+
+$Flags = @()
+if ($User.PasswordNeverExpires -or ($User.userAccountControl -band 0x10000)) { $Flags += "DONT_EXPIRE_PASSWORD (Password Never Expires)" }
+if ($User.userAccountControl -band 0x40000) { $Flags += "SMARTCARD_REQUIRED" }
+if ($User.userAccountControl -band 0x00800) { $Flags += "INTERDOMAIN_TRUST_ACCOUNT" }
+if ($User.userAccountControl -band 0x01000) { $Flags += "WORKSTATION_TRUST_ACCOUNT" }
+if ($User.userAccountControl -band 0x02000) { $Flags += "SERVER_TRUST_ACCOUNT" }
+
+$Failed += [pscustomobject]@{
+Account       = $User.SamAccountName
+Type          = $User.employeeType
+FailedControl = "Expiration disabled on account"
+Detail        = ($Flags -join "; ")
+}
+continue
+}
+
+# Determine effective password policy
+$ResultantPSO = $User.'msDS-ResultantPSO'
+
+if ($ResultantPSO) {
+
+if ($PSOs.ContainsKey($ResultantPSO)) {
+$EffectivePolicy = $PSOs[$ResultantPSO]
+$PolicySource = "PSO: $($EffectivePolicy.Name)"
+}
+else {
+$UnableToDetermine++
+$Failed += [pscustomobject]@{
+Account       = $User.SamAccountName
+Type          = $User.employeeType
+FailedControl = "Unable to determine"
+Detail        = "Resultant PSO not found: $ResultantPSO"
+}
+continue
+}
+
+}
+else {
+$EffectivePolicy = $DomainPolicy
+$PolicySource = "Default Domain Policy"
+}
+
+# Validate effective maximum password age
+if ($null -eq $EffectivePolicy.MaxPasswordAge) {
+$UnableToDetermine++
+$Failed += [pscustomobject]@{
+Account       = $User.SamAccountName
+Type          = $User.employeeType
+FailedControl = "Unable to determine"
+Detail        = "$PolicySource has no MaxPasswordAge value"
+}
+continue
+}
+
+$MaxPasswordAge = [math]::Abs(
+$EffectivePolicy.MaxPasswordAge.TotalDays
+)
+
+# Classify password expiration enforcement
+if ($MaxPasswordAge -eq 0) {
+$PolicyNoExpiration++
+$Failed += [pscustomobject]@{
+Account       = $User.SamAccountName
+Type          = $User.employeeType
+FailedControl = "Policy has no expiration"
+Detail        = "$PolicySource (MaxPasswordAge = 0)"
+}
+}
+elseif ($MaxPasswordAge -gt $RequiredMaxPasswordAge) {
+$PolicyExceeds180++
+$Failed += [pscustomobject]@{
+Account       = $User.SamAccountName
+Type          = $User.employeeType
+FailedControl = "Policy exceeds $RequiredMaxPasswordAge days"
+Detail        = "$PolicySource (MaxPasswordAge = $MaxPasswordAge days)"
+}
+}
+else {
+$Enforced++
+}
+}
+
+# Calculate AD enforcement coverage
+$Coverage = if ($TotalAccounts -gt 0) {
+"{0:N2}%" -f (
+($Enforced / $TotalAccounts) * 100
+)
+}
+else {
+"N/A"
+}
+
+# Internal population reconciliation
+$TotalEvaluated = $Enforced +
+$ExpirationDisabled +
+$PolicyExceeds180 +
+$PolicyNoExpiration +
+$UnableToDetermine
+
+if ($TotalEvaluated -ne $TotalAccounts) {
+Write-Warning "Password expiration counts do not reconcile."
+}
+
+if (($GenericAccounts + $ServiceAccounts) -ne $TotalAccounts) {
+Write-Warning "Account population counts do not reconcile."
+}
+
+if ($TotalAccounts -eq 0) {
+Write-Warning "No generic or service accounts were identified. Verify employeeType classifications."
+}
+
+# Evidence output
+Write-Host ""
+Write-Host "ISS-966 Evidence"
+Write-Host "Generic and Service Account Password Rotation"
+Write-Host ""
+Write-Host "Generated: $Generated"
+Write-Host "Domain: $Domain"
+Write-Host "Domain Controller: $Server"
+Write-Host "Required Password Rotation: $RequiredMaxPasswordAge days"
+
+Write-Host ""
+Write-Host "=== ACCOUNT POPULATION ==="
+Write-Host ""
+Write-Host "Total Generic Accounts: $GenericAccounts"
+Write-Host "Total Service Accounts: $ServiceAccounts"
+Write-Host "Total Generic and Service Accounts: $TotalAccounts"
+
+Write-Host ""
+Write-Host "=== AD PASSWORD EXPIRATION CONTROL ==="
+Write-Host ""
+Write-Host "Password Expiration Enforced by AD (<=180 Days): $Enforced"
+Write-Host "Password Expiration Disabled on Account: $ExpirationDisabled"
+Write-Host "Password Policy Exceeds 180 Days: $PolicyExceeds180"
+Write-Host "Password Policy Has No Expiration: $PolicyNoExpiration"
+Write-Host "Unable to Determine: $UnableToDetermine"
+
+Write-Host ""
+Write-Host "AD Enforcement Coverage: $Coverage"
+Write-Host ""
+
+Write-Host "=== ACCOUNTS FAILING AD PASSWORD EXPIRATION CONTROL ==="
+Write-Host ""
+if ($Failed.Count -gt 0) {
+$Failed |
+Sort-Object FailedControl, Account |
+Format-Table -AutoSize -Wrap |
+Out-String -Width 4096 |
+Write-Host
+}
+else {
+Write-Host "None"
+Write-Host ""
+}
