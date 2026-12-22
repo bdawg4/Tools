@@ -1,551 +1,150 @@
-
-#Requires -Modules ActiveDirectory
-
+<#
+.SYNOPSIS
+  Read-only report of owner and ACEs on CN=CDP,CN=Public Key Services,CN=Services,
+  <Configuration NC> and every object beneath it.
+.EXAMPLE
+  .\Get-CdpAclReport.ps1
+  .\Get-CdpAclReport.ps1 -Server dc01.corp.example.com -OutputPath C:\Temp\cdp.csv
+#>
 [CmdletBinding()]
-param (
+param(
     [string]$Server,
-
-    [string]$OutputPath = "C:\Temp\AD_CDP_ACL_Report.csv",
-
-    [switch]$ExplicitOnly,
-
-    [switch]$IncludeParentContainers
+    [string]$OutputPath = ".\CDP_ACL_Report_$(Get-Date -Format yyyyMMdd_HHmm).csv"
 )
+$ErrorActionPreference = 'Stop'
+$prefix = if ($Server) { "$Server/" } else { '' }
 
-Import-Module ActiveDirectory -ErrorAction Stop
+$rootDse  = [ADSI]"LDAP://${prefix}RootDSE"
+$configNC = [string]$rootDse.configurationNamingContext
+$schemaNC = [string]$rootDse.schemaNamingContext
+$rootNC   = [string]$rootDse.rootDomainNamingContext
+$forest   = ($rootNC -replace '^DC=', '') -replace ',DC=', '.'
+$cdpDN    = "CN=CDP,CN=Public Key Services,CN=Services,$configNC"
 
-# ============================================================
-# 1. Discover Active Directory configuration
-# ============================================================
-
-if (-not $Server) {
-    $Server = (Get-ADDomainController -Discover -Writable).HostName
+function Find-AD {
+    param([string]$Path, [string]$Filter, [string[]]$Props, [switch]$Security)
+    $s = New-Object System.DirectoryServices.DirectorySearcher([ADSI]$Path, $Filter, $Props)
+    $s.PageSize = 1000
+    if ($Security) { $s.SecurityMasks = 'Dacl, Owner' }
+    $s.FindAll()
 }
 
-$RootDSE = Get-ADRootDSE -Server $Server
-$Domain  = (Get-ADDomain -Server $Server).DNSRoot
-$ConfigNC = $RootDSE.configurationNamingContext
-$SchemaNC = $RootDSE.schemaNamingContext
-
-$ServicesDN = "CN=Services,$ConfigNC"
-$PKSDN = "CN=Public Key Services,$ServicesDN"
-$CDPDN = "CN=CDP,$PKSDN"
-
-Write-Host "Domain       : $Domain" -ForegroundColor Cyan
-Write-Host "Server       : $Server" -ForegroundColor Cyan
-Write-Host "Search Base  : $CDPDN" -ForegroundColor Cyan
-
-# ============================================================
-# 2. Build GUID lookup table
-#    Resolves attributes, classes and extended rights
-# ============================================================
-
-Write-Host "Building GUID lookup table..." -ForegroundColor Yellow
-
-$GuidMap = @{}
-
-$GuidMap[[guid]::Empty.ToString()] = "All"
-
-Get-ADObject `
-    -Server $Server `
-    -SearchBase $SchemaNC `
-    -LDAPFilter "(schemaIDGUID=*)" `
-    -Properties schemaIDGUID,lDAPDisplayName |
-ForEach-Object {
-
-    if ($_.schemaIDGUID) {
-
-        $Guid = [guid]::new([byte[]]$_.schemaIDGUID)
-
-        $GuidMap[$Guid.ToString()] = $_.lDAPDisplayName
-    }
+# GUID -> name map (schema classes/attributes and extended rights)
+$guidMap = @{}
+Find-AD "LDAP://$prefix$schemaNC" '(schemaIDGUID=*)' 'lDAPDisplayName','schemaIDGUID' | ForEach-Object {
+    $g = New-Object Guid(,[byte[]]$_.Properties['schemaidguid'][0])
+    $guidMap["$g"] = [string]$_.Properties['ldapdisplayname'][0]
+}
+Find-AD "LDAP://${prefix}CN=Extended-Rights,$configNC" '(objectClass=controlAccessRight)' 'displayName','rightsGuid' | ForEach-Object {
+    $guidMap[([string]$_.Properties['rightsguid'][0]).ToLower()] = [string]$_.Properties['displayname'][0]
+}
+function Resolve-Guid([Guid]$Guid) {
+    if ($Guid -eq [Guid]::Empty) { return 'All' }
+    if ($guidMap.ContainsKey("$Guid")) { return $guidMap["$Guid"] }
+    "$Guid"
 }
 
-Get-ADObject `
-    -Server $Server `
-    -SearchBase "CN=Extended-Rights,$ConfigNC" `
-    -LDAPFilter "(rightsGuid=*)" `
-    -Properties rightsGuid,displayName |
-ForEach-Object {
-
-    if ($_.rightsGuid) {
-
-        $Guid = [guid]$_.rightsGuid
-
-        $GuidMap[$Guid.ToString()] = $_.displayName
-    }
-}
-
-function Resolve-ADGuid {
-
-    param ([guid]$Guid)
-
-    if ($GuidMap.ContainsKey($Guid.ToString())) {
-        return $GuidMap[$Guid.ToString()]
-    }
-
-    return $Guid.ToString()
-}
-
-# ============================================================
-# 3. Resolve trustee name and object type
-# ============================================================
-
-$TrusteeCache = @{}
-
-function Resolve-Trustee {
-
-    param (
-        [System.Security.Principal.SecurityIdentifier]$SID
-    )
-
-    $SidValue = $SID.Value
-
-    if ($TrusteeCache.ContainsKey($SidValue)) {
-        return $TrusteeCache[$SidValue]
-    }
-
-    $TrusteeName = $SidValue
-    $TrusteeType = "Unresolved"
-
-    try {
-        $TrusteeName = $SID.Translate(
-            [System.Security.Principal.NTAccount]
-        ).Value
-    }
-    catch {
-        # Preserve SID if name resolution fails
-    }
-
-    # Convert SID to LDAP binary search format
-
-    $SidBytes = New-Object byte[] $SID.BinaryLength
-    $SID.GetBinaryForm($SidBytes, 0)
-
-    $LdapSID = ($SidBytes | ForEach-Object {
-        '\{0:X2}' -f $_
-    }) -join ''
-
-    try {
-
-        $ADObject = Get-ADObject `
-            -Server $Server `
-            -LDAPFilter "(objectSid=$LdapSID)" `
-            -SearchBase $RootDSE.defaultNamingContext `
-            -ErrorAction Stop |
-            Select-Object -First 1
-
-        if ($ADObject) {
-
-            switch ($ADObject.ObjectClass) {
-
-                "group"    { $TrusteeType = "Group" }
-                "user"     { $TrusteeType = "User" }
-                "computer" { $TrusteeType = "Computer" }
-
-                "msDS-GroupManagedServiceAccount" {
-                    $TrusteeType = "gMSA"
-                }
-
-                "msDS-ManagedServiceAccount" {
-                    $TrusteeType = "MSA"
-                }
-
-                "foreignSecurityPrincipal" {
-                    $TrusteeType = "Foreign Security Principal"
-                }
-
-                default {
-                    $TrusteeType = $ADObject.ObjectClass
-                }
-            }
-        }
-        elseif ($SidValue -notlike "S-1-5-21-*" -and
-                $TrusteeName -ne $SidValue) {
-
-            $TrusteeType = "Well-known or System SID"
-        }
-        elseif ($TrusteeName -ne $SidValue) {
-
-            $TrusteeType = "Resolved - Type Unknown"
-        }
-    }
-    catch {
-        # Continue if trustee lookup fails
-    }
-
-    $Result = [PSCustomObject]@{
-        Name = $TrusteeName
-        Type = $TrusteeType
-        SID  = $SidValue
-    }
-
-    $TrusteeCache[$SidValue] = $Result
-
-    return $Result
-}
-
-# ============================================================
-# 4. Classify permissions
-# ============================================================
-
-function Get-PermissionClassification {
-
-    param (
-        [System.DirectoryServices.ActiveDirectoryRights]$Rights
-    )
-
-    $Matched = @()
-    $Priority = "Low"
-    $Track = "Read / Other"
-
-    $RightsEnum = [System.DirectoryServices.ActiveDirectoryRights]
-
-    if (($Rights -band $RightsEnum::GenericAll) -eq
-        $RightsEnum::GenericAll) {
-
-        $Matched += "GenericAll"
-        $Priority = "Critical"
-        $Track = "Full Control"
-    }
+$trusteeCache = @{}
+function Resolve-Trustee([System.Security.Principal.SecurityIdentifier]$Sid) {
+    $key = $Sid.Value
+    if ($trusteeCache.ContainsKey($key)) { return $trusteeCache[$key] }
+    try { $name = $Sid.Translate([System.Security.Principal.NTAccount]).Value } catch { $name = $key }
+    $type = 'Unresolved'
+    if ($key -match '^S-1-(1-0|3-\d+|5-\d{1,2})$') { $type = 'Well-known' }
     else {
-
-        $PermissionNames = @(
-            "WriteDacl"
-            "WriteOwner"
-            "GenericWrite"
-            "WriteProperty"
-            "CreateChild"
-            "DeleteChild"
-            "Delete"
-            "DeleteTree"
-            "ExtendedRight"
-            "Self"
-            "GenericRead"
-            "ReadProperty"
-            "ReadControl"
-            "ListChildren"
-            "ListObject"
-            "AccessSystemSecurity"
-            "Synchronize"
-        )
-
-        foreach ($Permission in $PermissionNames) {
-
-            $Flag = [System.Enum]::Parse(
-                $RightsEnum,
-                $Permission
-            )
-
-            if (($Rights -band $Flag) -eq $Flag) {
-                $Matched += $Permission
-            }
-        }
-
-        if ($Matched -contains "WriteDacl" -or
-            $Matched -contains "WriteOwner") {
-
-            $Priority = "Critical"
-            $Track = "Permission / Ownership Control"
-        }
-        elseif ($Matched -contains "GenericWrite" -or
-                $Matched -contains "WriteProperty" -or
-                $Matched -contains "CreateChild" -or
-                $Matched -contains "DeleteChild" -or
-                $Matched -contains "Delete" -or
-                $Matched -contains "DeleteTree") {
-
-            $Priority = "High"
-            $Track = "Object Modification"
-        }
-        elseif ($Matched -contains "ExtendedRight" -or
-                $Matched -contains "Self" -or
-                $Matched -contains "AccessSystemSecurity") {
-
-            $Priority = "Medium"
-            $Track = "Special Permissions"
-        }
+        try {
+            $hit = Find-AD "GC://$forest" "(objectSid=$key)" 'objectClass' | Select-Object -First 1
+            if ($hit) { $type = [string]($hit.Properties['objectclass'] | Select-Object -Last 1) }
+            elseif ($key -like 'S-1-5-32-*') { $type = 'group' }
+        } catch { Write-Warning "Type lookup failed for $key : $_" }
     }
+    $trusteeCache[$key] = [pscustomobject]@{ Name = $name; Type = $type }
+    $trusteeCache[$key]
+}
 
-    if ($Matched.Count -eq 0) {
-        $Matched = @($Rights.ToString())
+# ---- Classification rules: adjust to your own standard ----
+$expected = '^(S-1-5-18|S-1-5-9|S-1-5-32-544|S-1-5-21-.+-(512|519))$'
+$broad    = '^(S-1-1-0|S-1-5-7|S-1-5-11|S-1-5-32-545|S-1-5-21-.+-(513|515))$'
+$certPub  = '^S-1-5-21-.+-517$'
+$watch    = 'GenericAll','WriteDacl','WriteOwner','GenericWrite','WriteProperty',
+            'CreateChild','DeleteChild','Delete','DeleteTree'
+
+function Get-Matched([System.DirectoryServices.ActiveDirectoryRights]$Rights) {
+    if (($Rights -band 983551) -eq 983551) { return 'GenericAll' }
+    $hits = foreach ($w in $watch) {
+        $mask = [int][System.DirectoryServices.ActiveDirectoryRights]$w
+        if (([int]$Rights -band $mask) -eq $mask) { $w }
     }
+    $hits -join '; '
+}
 
-    return [PSCustomObject]@{
-        Priority = $Priority
-        Track    = $Track
-        Matched  = ($Matched -join "; ")
+function Get-Class([string]$Sid, [string]$Matched, [string]$AceType) {
+    if ($AceType -eq 'Deny' -or -not $Matched)          { return 'P5', 'Info' }
+    if ($Sid -match $broad)                             { return 'P1', 'Remediate' }
+    if ($Sid -match $expected)                          { return 'P4', 'Baseline' }
+    if ($Sid -match $certPub)                           { return 'P3', 'Review' }
+    if ($Matched -match 'GenericAll|WriteDacl|WriteOwner') { return 'P2', 'Investigate' }
+    'P3', 'Review'
+}
+
+function Get-AppliesTo($Inheritance, [Guid]$InheritedType) {
+    $what = if ($InheritedType -eq [Guid]::Empty) { 'objects' } else { "$(Resolve-Guid $InheritedType) objects" }
+    switch ("$Inheritance") {
+        'None'            { 'This object only' }
+        'All'             { "This object and all descendant $what" }
+        'Descendents'     { "All descendant $what" }
+        'SelfAndChildren' { "This object and child $what" }
+        'Children'        { "Child $what only" }
     }
 }
 
-# ============================================================
-# 5. Resolve inheritance scope
-# ============================================================
-
-function Get-AppliesTo {
-
-    param ($ACE)
-
-    $Scope = switch ($ACE.InheritanceType.ToString()) {
-
-        "None" {
-            "This object only"
-        }
-
-        "All" {
-            "This object and all descendant objects"
-        }
-
-        "Descendents" {
-            "All descendant objects"
-        }
-
-        "SelfAndChildren" {
-            "This object and immediate child objects"
-        }
-
-        "Children" {
-            "Immediate child objects only"
-        }
-
-        default {
-            $ACE.InheritanceType.ToString()
-        }
-    }
-
-    if ($ACE.InheritedObjectType -ne [guid]::Empty) {
-
-        $InheritedClass = Resolve-ADGuid `
-            -Guid $ACE.InheritedObjectType
-
-        $Scope = "$Scope [Inherited class: $InheritedClass]"
-    }
-
-    return $Scope
-}
-
-# ============================================================
-# 6. Enumerate CDP container and all descendants
-# ============================================================
-
-Write-Host "Enumerating CDP objects..." -ForegroundColor Yellow
-
-$Objects = @(Get-ADObject `
-    -Server $Server `
-    -SearchBase $CDPDN `
-    -SearchScope Subtree `
-    -LDAPFilter "(objectClass=*)" `
-    -Properties objectClass `
-    -ErrorAction Stop)
-
-# Optionally include the parent containers
-
-if ($IncludeParentContainers) {
-
-    foreach ($ParentDN in @($ConfigNC, $ServicesDN, $PKSDN)) {
-
-        $Objects += Get-ADObject `
-            -Server $Server `
-            -Identity $ParentDN `
-            -Properties objectClass `
-            -ErrorAction Stop
+function New-Row($Sid, $Rights, $Matched, $ObjectType, $Inheritance, $AppliesTo, $DN, $Class, $AceType) {
+    $t = Resolve-Trustee $Sid
+    $priority, $track = Get-Class $Sid.Value $Matched $AceType
+    [pscustomobject][ordered]@{
+        'Domain'           = $forest
+        'Priority'         = $priority
+        'Track'            = $track
+        'Trustee'          = $t.Name
+        'Trustee type'     = $t.Type
+        'Matched'          = $Matched
+        'Rights'           = $Rights
+        'Object type'      = $ObjectType
+        'Trustee Sid'      = $Sid.Value
+        'Inheritance Type' = $Inheritance
+        'Applies To'       = $AppliesTo
+        'Target DN'        = $DN
+        'Target class'     = $Class
     }
 }
 
-$Objects = @($Objects |
-    Sort-Object DistinguishedName -Unique)
+$objects = Find-AD "LDAP://$prefix$cdpDN" '(objectClass=*)' 'distinguishedName','objectClass','nTSecurityDescriptor' -Security
+$sidType = [System.Security.Principal.SecurityIdentifier]
 
-Write-Host "Objects found: $($Objects.Count)" `
-    -ForegroundColor Green
-
-# ============================================================
-# 7. Read ACLs and generate report
-# ============================================================
-
-$FailedObjects = New-Object `
-    'System.Collections.Generic.List[object]'
-
-$Report = @(foreach ($Object in $Objects) {
-
-    $DN = $Object.DistinguishedName
-
-    Write-Host "Processing: $DN" -ForegroundColor Gray
-
-    $Entry = $null
-
-    try {
-
-        # Bind directly to the selected domain controller
-
-        $Entry = New-Object `
-            System.DirectoryServices.DirectoryEntry(
-                "LDAP://$Server/$DN"
-            )
-
-        # Request DACL only
-
-        $Entry.Options.SecurityMasks = `
-            [System.DirectoryServices.SecurityMasks]::Dacl
-
-        $Entry.RefreshCache(
-            @("nTSecurityDescriptor")
-        )
-
-        $ACL = $Entry.ObjectSecurity
-
-        # Retrieve explicit and inherited ACEs as SIDs
-
-        $ACEs = $ACL.GetAccessRules(
-            $true,
-            (-not $ExplicitOnly.IsPresent),
-            [System.Security.Principal.SecurityIdentifier]
-        )
-
-        foreach ($ACE in $ACEs) {
-
-            $Trustee = Resolve-Trustee `
-                -SID $ACE.IdentityReference
-
-            $Classification = Get-PermissionClassification `
-                -Rights $ACE.ActiveDirectoryRights
-
-            $ObjectType = Resolve-ADGuid `
-                -Guid $ACE.ObjectType
-
-            $AppliesTo = Get-AppliesTo -ACE $ACE
-
-            [PSCustomObject][ordered]@{
-
-                "Domain" = $Domain
-
-                "Priority" = $Classification.Priority
-
-                "Track" = $Classification.Track
-
-                "Trustee" = $Trustee.Name
-
-                "Trustee type" = $Trustee.Type
-
-                "Matched" = $Classification.Matched
-
-                "Rights" = $ACE.ActiveDirectoryRights.ToString()
-
-                "Object type" = $ObjectType
-
-                "Trustee Sid" = $Trustee.SID
-
-                "Inheritance Type" = `
-                    $ACE.InheritanceType.ToString()
-
-                "Applies To" = $AppliesTo
-
-                "Target DN" = $DN
-
-                "Target class" = $Object.ObjectClass
-
-                "Access Type" = `
-                    $ACE.AccessControlType.ToString()
-
-                "Is Inherited" = $ACE.IsInherited
-            }
-        }
+$report = foreach ($o in $objects) {
+    $dn    = [string]$o.Properties['distinguishedname'][0]
+    $class = [string]($o.Properties['objectclass'] | Select-Object -Last 1)
+    if (-not $o.Properties['ntsecuritydescriptor'].Count) {
+        Write-Warning "Cannot read security descriptor: $dn"
+        continue
     }
-    catch {
+    $sd = New-Object System.DirectoryServices.ActiveDirectorySecurity
+    $sd.SetSecurityDescriptorBinaryForm([byte[]]$o.Properties['ntsecuritydescriptor'][0])
 
-        Write-Warning "Failed to read ACL: $DN"
+    # Owner can rewrite the DACL, so it is reported as its own row
+    New-Row $sd.GetOwner($sidType) 'Owner' 'WriteDacl (owner)' 'All' 'None' 'This object only' $dn $class 'Allow'
 
-        $FailedObjects.Add([PSCustomObject]@{
-            "Target DN" = $DN
-            "Error" = $_.Exception.Message
-        })
+    foreach ($ace in $sd.GetAccessRules($true, $true, $sidType)) {
+        $rights = "$($ace.ActiveDirectoryRights)"
+        if ($ace.AccessControlType -eq 'Deny') { $rights = "DENY: $rights" }
+        New-Row $ace.IdentityReference $rights (Get-Matched $ace.ActiveDirectoryRights) `
+            (Resolve-Guid $ace.ObjectType) "$($ace.InheritanceType)" `
+            (Get-AppliesTo $ace.InheritanceType $ace.InheritedObjectType) `
+            $dn $class "$($ace.AccessControlType)"
     }
-    finally {
-
-        if ($Entry) {
-            $Entry.Dispose()
-        }
-    }
-})
-
-# ============================================================
-# 8. Export CSV report
-# ============================================================
-
-$OutputPath = [System.IO.Path]::GetFullPath($OutputPath)
-$OutputFolder = Split-Path -Path $OutputPath -Parent
-
-if (-not (Test-Path $OutputFolder)) {
-
-    New-Item `
-        -Path $OutputFolder `
-        -ItemType Directory `
-        -Force | Out-Null
 }
 
-$PriorityOrder = @{
-    "Critical" = 1
-    "High"     = 2
-    "Medium"   = 3
-    "Low"      = 4
-}
-
-$Report |
-    Sort-Object `
-        @{Expression = {$PriorityOrder[$_.Priority]}},
-        "Target DN",
-        "Trustee" |
-    Export-Csv `
-        -Path $OutputPath `
-        -NoTypeInformation `
-        -Encoding UTF8
-
-# Export failed objects separately
-
-if ($FailedObjects.Count -gt 0) {
-
-    $ErrorPath = Join-Path $OutputFolder (
-        [System.IO.Path]::GetFileNameWithoutExtension(
-            $OutputPath
-        ) + "_Errors.csv"
-    )
-
-    $FailedObjects |
-        Export-Csv `
-            -Path $ErrorPath `
-            -NoTypeInformation `
-            -Encoding UTF8
-
-    Write-Warning "Some ACLs could not be read: $ErrorPath"
-}
-
-# ============================================================
-# 9. Display report summary
-# ============================================================
-
-Write-Host ""
-Write-Host "========== REPORT SUMMARY ==========" `
-    -ForegroundColor Cyan
-
-Write-Host "Domain           : $Domain"
-Write-Host "Domain Controller: $Server"
-Write-Host "Objects Found    : $($Objects.Count)"
-Write-Host "Failed Objects   : $($FailedObjects.Count)"
-Write-Host "Total ACEs       : $($Report.Count)"
-
-Write-Host "Explicit ACEs    : $(@(
-    $Report | Where-Object { -not $_.'Is Inherited' }
-).Count)"
-
-Write-Host "Inherited ACEs   : $(@(
-    $Report | Where-Object { $_.'Is Inherited' }
-).Count)"
-
-Write-Host ""
-
-$Report |
-    Group-Object Priority |
-    Select-Object Name,Count |
-    Format-Table -AutoSize
-
-Write-Host "Report saved to: $OutputPath" `
-    -ForegroundColor Green
+$report = $report | Sort-Object Priority, 'Target DN', Trustee
+$report | Export-Csv -Path $OutputPath -NoTypeInformation -Encoding UTF8
+$report | Group-Object Priority, Track | Sort-Object Name | Format-Table Name, Count -AutoSize
+Write-Host "$(@($report).Count) rows from $(@($objects).Count) objects written to $OutputPath"
