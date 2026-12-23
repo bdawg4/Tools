@@ -2,23 +2,40 @@ function ConvertTo-Date($text) {
     if ($text -and $text.Trim()) { [datetime]::Parse($text.Trim()) }
 }
 
-$config = 'HKLM:\SYSTEM\CurrentControlSet\Services\CertSvc\Configuration'
-$active = (Get-ItemProperty $config).Active
-$caName = (Get-ItemProperty "$config\$active").CommonName
+$configNC = [string]([ADSI]'LDAP://RootDSE').configurationNamingContext
 
-Get-ChildItem "$env:windir\System32\CertSrv\CertEnroll\*.crl" | ForEach-Object {
-    $dump = certutil -dump $_.FullName
+$searcher = [adsisearcher]'(objectClass=cRLDistributionPoint)'
+$searcher.SearchRoot = [ADSI]"LDAP://CN=CDP,CN=Public Key Services,CN=Services,$configNC"
+$searcher.PageSize = 200
+'cn','distinguishedname','certificaterevocationlist','deltarevocationlist' |
+    ForEach-Object { [void]$searcher.PropertiesToLoad.Add($_) }
 
-    $thisUpdate  = $dump | Select-String 'ThisUpdate:\s*(.+)$' | Select-Object -First 1
-    $nextUpdate  = $dump | Select-String 'NextUpdate:\s*(.+)$' | Select-Object -First 1
-    # The publish date is on the line below its label
-    $nextPublish = $dump | Select-String 'Next CRL Publish' -Context 0,1 | Select-Object -First 1
+$temp = [IO.Path]::GetTempFileName()
 
-    [pscustomobject]@{
-        CAName         = $caName
-        CRLFile        = $_.Name
-        EffectiveDate  = ConvertTo-Date $(if ($thisUpdate)  { $thisUpdate.Matches[0].Groups[1].Value })
-        NextCRLPublish = ConvertTo-Date $(if ($nextPublish) { $nextPublish.Context.PostContext[0] })
-        ExpirationDate = ConvertTo-Date $(if ($nextUpdate)  { $nextUpdate.Matches[0].Groups[1].Value })
+$report = foreach ($entry in $searcher.FindAll()) {
+    $p = $entry.Properties
+    foreach ($type in 'certificaterevocationlist','deltarevocationlist') {
+        if (-not $p[$type].Count) { continue }
+        $bytes = [byte[]]$p[$type][0]
+        if ($bytes.Length -lt 50) { continue }   # empty placeholder
+
+        [IO.File]::WriteAllBytes($temp, $bytes)
+        $dump = certutil -dump $temp
+
+        $thisUpdate  = $dump | Select-String 'ThisUpdate:\s*(.+)$' | Select-Object -First 1
+        $nextUpdate  = $dump | Select-String 'NextUpdate:\s*(.+)$' | Select-Object -First 1
+        $nextPublish = $dump | Select-String 'Next CRL Publish' -Context 0,1 | Select-Object -First 1
+
+        [pscustomobject]@{
+            CAName         = $p['cn'][0]
+            Server         = ($p['distinguishedname'][0] -split ',')[1] -replace '^CN='
+            Type           = if ($type -like 'delta*') { 'Delta' } else { 'Base' }
+            EffectiveDate  = ConvertTo-Date $(if ($thisUpdate)  { $thisUpdate.Matches[0].Groups[1].Value })
+            NextCRLPublish = ConvertTo-Date $(if ($nextPublish) { $nextPublish.Context.PostContext[0] })
+            ExpirationDate = ConvertTo-Date $(if ($nextUpdate)  { $nextUpdate.Matches[0].Groups[1].Value })
+        }
     }
-} | Format-Table -AutoSize
+}
+
+Remove-Item $temp
+$report | Sort-Object ExpirationDate | Format-Table -AutoSize
