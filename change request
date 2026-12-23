@@ -1,0 +1,23 @@
+Change Summary:
+Correct the permission inheritance on the affected CA containers under the CDP container in Active Directory, changing the applicable permissions from “This object only” to “This object and all descendant objects” to support proper CRL publication.
+
+Business Justification:
+Break-fix to address recurring CRL publication failures that result in certificate validation issues and disruption to dependent applications and services.
+
+Expected Impact:
+No service disruption is anticipated. The change is limited to Active Directory permissions and does not require service restarts or server reboots.
+
+Rollout Plan:
+- Export and document existing ACL permissions on the affected CA containers.
+- Modify the applicable permission inheritance settings.
+- Allow Active Directory replication to propagate the changes.
+Rollback Plan:
+Restore the modified ACL entries to their original permission and inheritance settings using the pre-change export as a reference.
+
+Validation Plan:
+- Verify the updated permissions are inherited by the applicable descendant objects.
+- Confirm successful Active Directory replication.
+- Execute certutil -crl to validate successful CRL publication.
+- Verify CRL validity and accessibility through PKIView.
+- Monitor the next scheduled automatic CRL publication to confirm the permanent resolution.
+Note: The change assumes that incorrect permission inheritance is contributing to the recurring failures. Successful automatic CRL publication at the next scheduled interval will be required to confirm full resolution.
